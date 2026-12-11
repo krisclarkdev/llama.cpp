@@ -826,6 +826,74 @@ template <> struct fg_soa<block_q6_K> {
     }
 };
 
+template <> struct fg_soa<block_iq3_xxs> {
+    static constexpr bool supported = true;
+
+    // [qs][d]
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib, const int kb,
+                                      typename E::pair * a) {
+        const uint8_t *  qs    = x + ib * (3 * QK_K / 8);
+        const int        sub   = kb % (QK_K / 32);
+        const uint8_t *  q3    = qs + 8 * sub;
+        const uint16_t * gas   = (const uint16_t *) (qs + QK_K / 4) + 2 * sub;
+        const uint32_t   aux32 = gas[0] | (gas[1] << 16);
+        const float      d     = (float) ((const sycl::half *) (x + nblocks * (3 * QK_K / 8)))[ib] *
+                                 (0.5f + (aux32 >> 28)) * 0.5f;
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid1 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 0]);
+            const uint8_t * grid2 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 1]);
+            const uint8_t   signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                t[j + 0] = d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
+                t[j + 4] = d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+template <> struct fg_soa<block_iq3_s> {
+    static constexpr bool supported = true;
+
+    // [qs][qh][signs][d + scales records]
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib, const int kb,
+                                      typename E::pair * a) {
+        const int       sub        = kb % (QK_K / 32);
+        const uint8_t * qs         = x + ib * (QK_K / 4) + 8 * sub;
+        const uint8_t * qh_base    = x + nblocks * (QK_K / 4);
+        const uint8_t * signs_base = qh_base + nblocks * (QK_K / 32);
+        const uint8_t * meta_base  = signs_base + nblocks * (QK_K / 8);
+        const uint8_t * signs      = signs_base + ib * (QK_K / 8) + 4 * sub;
+        const uint8_t * meta       = meta_base + ib * (sizeof(ggml_half) + IQ3S_N_SCALE);
+        const int       qh         = qh_base[ib * (QK_K / 32) + sub];
+        const float     d          = (float) ((const sycl::half *) meta)[0] *
+                                     (1 + 2 * ((meta[sizeof(ggml_half) + sub / 2] >> (4 * (sub % 2))) & 0xf));
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint32_t grid1 = iq3s_grid[qs[2 * il + 0] | ((qh << (8 - 2 * il)) & 256)];
+            const uint32_t grid2 = iq3s_grid[qs[2 * il + 1] | ((qh << (7 - 2 * il)) & 256)];
+            const int      sgn   = signs[il];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float g1a = (float) ((grid1 >> (16 * j + 0)) & 0xff);
+                const float g1b = (float) ((grid1 >> (16 * j + 8)) & 0xff);
+                const float g2a = (float) ((grid2 >> (16 * j + 0)) & 0xff);
+                const float g2b = (float) ((grid2 >> (16 * j + 8)) & 0xff);
+                const int   s   = 2 * j;
+                a[4 * il + j]     = E::make(d * ((sgn & (1 << (s + 0))) ? -g1a : g1a),
+                                            d * ((sgn & (1 << (s + 1))) ? -g1b : g1b));
+                a[4 * il + j + 2] = E::make(d * ((sgn & (1 << (s + 4))) ? -g2a : g2a),
+                                            d * ((sgn & (1 << (s + 5))) ? -g2b : g2b));
+            }
+        }
+    }
+};
+
 template <ggml_type type> struct fg_soa_iq4 {
     static constexpr bool supported = true;
     // [qs][per-block records]; k step kb is 32-value group kb % groups of block ib
